@@ -90,9 +90,14 @@ def _number_to_arabic_words(value: Any) -> str | None:
     # Remove unnecessary trailing zeros (9900.00 → 9900)
     d = d.normalize()
 
-    # num2words supports decimals via 'to' parameter
     try:
-        return num2words(d, lang="ar")
+        if d == d.to_integral_value():
+            return num2words(int(d), lang="ar")
+        # num2words' Arabic decimals are garbled ("اثنا عشر  , خمسون"), so read
+        # them the spoken way: "<integer> فاصلة <fraction digits as a number>".
+        sign = "سالب " if d < 0 else ""
+        int_part, frac_part = format(abs(d), "f").split(".")
+        return f"{sign}{num2words(int(int_part), lang='ar')} فاصلة {num2words(int(frac_part), lang='ar')}"
     except Exception:
         return None
 
@@ -156,7 +161,10 @@ def _format_value(value: Any) -> str:
     return str(value).translate(_WESTERN_TO_ARABIC)
 
 
-_NUMERAL_RE = re.compile(r"\b\d[\d,]*(?:\.\d+)?\b")
+# Digit-boundary lookarounds instead of \b: Arabic prefixes (و، ب، ل) attach directly
+# to numbers ("و12000"), and \b sees no boundary between a letter and a digit.
+# Thousands separators must be well-formed so trailing punctuation ("5000,") is kept.
+_NUMERAL_RE = re.compile(r"(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\d])")
 
 
 def numerals_to_arabic_words(text: str) -> str:

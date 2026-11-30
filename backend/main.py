@@ -209,7 +209,8 @@ def process_audio(request: Request, audio: str = Form("")):
         encoded_audio = parts[1] if len(parts) == 2 else parts[0]
         audio_bytes = base64.b64decode(encoded_audio)
 
-        temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
+        # Browser MediaRecorder sends webm/opus; the decoder sniffs the real format.
+        temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".webm")
         temp_file.write(audio_bytes)
         temp_file.close()
         temp_path = temp_file.name

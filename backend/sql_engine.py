@@ -1,11 +1,10 @@
-import json
 import logging
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any, Iterator
 
-import requests
 from sqlglot import exp, parse_one
 
 from database import validate_read_only_sql
@@ -30,137 +29,145 @@ system_message = (
 )
 
 
-def get_ollama_base_url() -> str:
-    return os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+# ────────────── llama.cpp (Metal / Apple Silicon) ──────────────
+
+_TRUE = {"1", "true", "yes", "on"}
+
+_llm: Any | None = None
+# llama.cpp contexts are not thread-safe; FastAPI runs sync endpoints in a thread pool.
+_llm_lock = threading.Lock()
 
 
-def get_ollama_model() -> str:
-    return os.getenv("OLLAMA_MODEL", "llama3.1:8b")
-
-
-def get_ollama_think() -> bool:
-    return os.getenv("OLLAMA_THINK", "false").strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _resolve_ollama_log_file() -> Path | None:
-    explicit_path = os.getenv("OLLAMA_LOG_PATH", "").strip()
-    if explicit_path:
-        path = Path(explicit_path)
-        if path.exists() and path.is_file():
-            return path
-
-    local_appdata = os.getenv("LOCALAPPDATA", "").strip()
-    candidates = [
-        Path(local_appdata) / "Ollama" / "app.log" if local_appdata else None,
-        Path.home() / ".ollama" / "logs" / "app.log",
-        Path.home() / ".ollama" / "logs" / "server.log",
-    ]
-
-    for candidate in candidates:
-        if candidate and candidate.exists() and candidate.is_file():
-            return candidate
-    return None
-
-
-def _get_ollama_log_tail() -> str:
-    include_tail = os.getenv("OLLAMA_INCLUDE_LOG_TAIL", "true").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-    if not include_tail:
-        return ""
-
-    log_file = _resolve_ollama_log_file()
-    if not log_file:
-        return ""
-
+def _env_int(name: str, default: int) -> int:
     try:
-        tail_lines_raw = os.getenv("OLLAMA_LOG_TAIL_LINES", "25").strip()
-        tail_lines = max(1, min(200, int(tail_lines_raw)))
+        return int(os.getenv(name, str(default)).strip())
     except ValueError:
-        tail_lines = 25
+        return default
+
+
+def get_llama_model_path() -> Path:
+    raw = os.getenv("LLAMA_MODEL_PATH", "").strip()
+    if not raw:
+        raise RuntimeError("LLAMA_MODEL_PATH is not set. Point it at a local .gguf model file.")
+    return Path(raw).expanduser()
+
+
+def _generation_options() -> dict[str, Any]:
+    return {
+        "temperature": 0.1,
+        "top_p": 0.8,
+        "max_tokens": _env_int("LLAMA_MAX_TOKENS", 1024),
+    }
+
+
+def load_llm() -> Any | None:
+    """Load the GGUF model once, offloading all layers to the Apple GPU via Metal."""
+    global _llm
+    if _llm is not None:
+        return _llm
 
     try:
-        lines = log_file.read_text(encoding="utf-8", errors="ignore").splitlines()
-    except Exception:
-        return ""
+        from llama_cpp import Llama
 
-    if not lines:
-        return ""
+        model_path = get_llama_model_path()
+        if not model_path.is_file():
+            raise FileNotFoundError(f"GGUF model not found: {model_path}")
 
-    tail = "\n".join(lines[-tail_lines:])
-    return f"\nRecent Ollama logs ({log_file}):\n{tail}"
-
-
-def check_ollama_connection() -> None:
-    base_url = get_ollama_base_url()
-    try:
-        response = requests.get(f"{base_url}/api/tags", timeout=10)
-        if response.status_code == 200:
-            logger.info("Successfully connected to Ollama server")
-            ollama_log_file = _resolve_ollama_log_file()
-            if ollama_log_file:
-                logger.info("Using Ollama log file: %s", ollama_log_file)
-        else:
-            logger.warning("Ollama server returned status code %s", response.status_code)
+        n_threads = _env_int("LLAMA_N_THREADS", 0) or None  # None → llama.cpp picks
+        logger.info("Loading llama.cpp model from %s (Metal)...", model_path)
+        _llm = Llama(
+            model_path=str(model_path),
+            n_gpu_layers=_env_int("LLAMA_N_GPU_LAYERS", -1),  # -1 = all layers on Metal GPU
+            n_ctx=_env_int("LLAMA_N_CTX", 8192),
+            n_batch=_env_int("LLAMA_N_BATCH", 512),
+            n_threads=n_threads,
+            flash_attn=os.getenv("LLAMA_FLASH_ATTN", "true").strip().lower() in _TRUE,
+            chat_format=os.getenv("LLAMA_CHAT_FORMAT", "").strip() or None,  # None → use GGUF template
+            verbose=os.getenv("LLAMA_VERBOSE", "false").strip().lower() in _TRUE,
+        )
+        logger.info("llama.cpp model loaded.")
+        return _llm
     except Exception as e:
-        logger.warning("Could not connect to Ollama server: %s", e)
+        logger.error("Error loading llama.cpp model: %s", e)
+        _llm = None
+        return None
+
+
+def _require_llm() -> Any:
+    llm = load_llm()
+    if llm is None:
+        raise RuntimeError("llama.cpp model is not loaded (check LLAMA_MODEL_PATH and logs).")
+    return llm
+
+
+_THINK_BLOCK = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_think(text: str) -> str:
+    """Remove reasoning blocks emitted by thinking models (e.g. Qwen3)."""
+    text = _THINK_BLOCK.sub("", text)
+    # Unterminated block (hit max_tokens mid-thought) → drop the rest
+    idx = text.lower().find("<think>")
+    return text[:idx] if idx >= 0 else text
 
 
 def generate_resp(messages: list[dict[str, str]]) -> str:
-    api_url = f"{get_ollama_base_url()}/api/chat"
-    payload = {
-        "model": get_ollama_model(),
-        "messages": messages,
-        "think": get_ollama_think(),
-        "stream": False,
-        "options": {
-            "temperature": 0.1,
-            "top_p": 0.8,
-            "num_predict": 1024,
-        },
-    }
+    llm = _require_llm()
     try:
-        response = requests.post(api_url, json=payload, timeout=60)
+        with _llm_lock:
+            response = llm.create_chat_completion(messages=messages, stream=False, **_generation_options())
     except Exception as exc:
-        raise RuntimeError(f"Ollama API request failed: {exc}{_get_ollama_log_tail()}") from exc
+        raise RuntimeError(f"llama.cpp completion failed: {exc}") from exc
 
-    if response.status_code != 200:
-        raise RuntimeError(
-            f"Ollama API request failed with status {response.status_code}: {response.text}"
-            f"{_get_ollama_log_tail()}"
-        )
-    message_content = response.json().get("message", {}).get("content", "")
-    if not message_content:
-        raise RuntimeError(f"Ollama response did not include message content{_get_ollama_log_tail()}")
-    return message_content
+    content = response.get("choices", [{}])[0].get("message", {}).get("content") or ""
+    content = _strip_think(content).strip()
+    if not content:
+        raise RuntimeError("llama.cpp response did not include message content")
+    return content
 
 
 def generate_resp_stream(messages: list[dict[str, str]]) -> Iterator[str]:
-    api_url = f"{get_ollama_base_url()}/api/chat"
-    payload = {
-        "model": get_ollama_model(),
-        "messages": messages,
-        "think": get_ollama_think(),
-        "stream": True,
-        "options": {"temperature": 0.1, "top_p": 0.8, "num_predict": 1024},
-    }
+    llm = _require_llm()
     try:
-        with requests.post(api_url, json=payload, stream=True, timeout=120) as resp:
-            resp.raise_for_status()
-            for raw in resp.iter_lines():
-                if not raw:
+        with _llm_lock:
+            in_think = False
+            pending = ""
+            for part in llm.create_chat_completion(messages=messages, stream=True, **_generation_options()):
+                delta = part.get("choices", [{}])[0].get("delta", {}).get("content")
+                if not delta:
                     continue
-                data = json.loads(raw)
-                if data.get("done"):
-                    break
-                content = data.get("message", {}).get("content", "")
-                if content:
-                    yield content
+                pending += delta
+                # Filter <think>…</think> spans that may be split across tokens
+                while pending:
+                    if in_think:
+                        end = pending.lower().find("</think>")
+                        if end < 0:
+                            pending = pending[-8:]  # keep a tail in case the tag is split
+                            break
+                        pending = pending[end + len("</think>"):].lstrip()
+                        in_think = False
+                    else:
+                        start = pending.lower().find("<think>")
+                        if start >= 0:
+                            if start:
+                                yield pending[:start]
+                            pending = pending[start + len("<think>"):]
+                            in_think = True
+                            continue
+                        # Hold back a possible partial "<think" at the end
+                        lt = pending.rfind("<")
+                        if lt >= 0 and "<think>".startswith(pending[lt:].lower()):
+                            if lt:
+                                yield pending[:lt]
+                            pending = pending[lt:]
+                        else:
+                            yield pending
+                            pending = ""
+                        break
+            if pending and not in_think:
+                yield pending
     except Exception as exc:
-        raise RuntimeError(f"Ollama streaming request failed: {exc}{_get_ollama_log_tail()}") from exc
+        raise RuntimeError(f"llama.cpp streaming completion failed: {exc}") from exc
 
 
 def _schema_table_names(db_schema: str) -> set[str]:

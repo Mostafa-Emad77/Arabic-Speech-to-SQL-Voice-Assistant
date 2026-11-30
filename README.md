@@ -22,8 +22,8 @@ An open-source Arabic Voice Assistant that converts spoken Arabic into SQL queri
 ## Features
 
 ### Core
-- **Arabic Speech Recognition** — Converts spoken Arabic to text using `faster-whisper` (`large-v3-turbo` model with INT8 compute for fast GPU transcription).
-- **Text-to-SQL via LLM** — Translates Arabic questions into SQL using a local Ollama model (e.g., `qwen3.5:4b`, `llama3.1:8b`).
+- **Arabic Speech Recognition** — Converts spoken Arabic to text using Whisper `large-v3-turbo` — `mlx-whisper` on the Apple Silicon GPU (MLX), or `faster-whisper` on NVIDIA GPU / CPU elsewhere.
+- **Text-to-SQL via LLM** — Translates Arabic questions into SQL using a local GGUF model run in-process by llama.cpp with Apple Metal GPU acceleration (e.g., Qwen, Llama 3.1).
 - **Arabic Text-to-Speech** — Reads results aloud using the Supertonic TTS engine.
 - **MySQL Database Integration** — Queries any MySQL database and returns structured results.
 
@@ -62,8 +62,8 @@ An open-source Arabic Voice Assistant that converts spoken Arabic into SQL queri
 backend/
   main.py                    # FastAPI app — endpoints, lifespan, routing
   arabic_voice_assistant.py  # Orchestrator/facade for all assistant workflows
-  speech.py                  # Audio recording and faster-whisper transcription
-  sql_engine.py              # Ollama text-to-SQL with prompt engineering
+  speech.py                  # Audio decoding (PyAV) and Whisper transcription (mlx-whisper / faster-whisper)
+  sql_engine.py              # llama.cpp (Metal) text-to-SQL with prompt engineering
   database.py                # DB connection, schema loading, query execution, SQL validation
   data_upload.py             # CSV/Excel upload → dynamic MySQL database creation
   response_formatter.py      # Arabic response formatting (numbers, dates, columns)
@@ -87,15 +87,17 @@ README.md
 ## Requirements
 - **Python 3.12+**
 - **MySQL Server** (local or remote)
-- **[Ollama](https://ollama.com/)** (local LLM inference)
-- **GPU recommended** for faster-whisper ASR (falls back to CPU)
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** via `llama-cpp-python` (local LLM inference, Metal on Apple Silicon)
+- **Apple Silicon (M1–M4)**: ASR (MLX) and LLM (llama.cpp Metal) run on the GPU; TTS runs on CPU via ONNX Runtime
+- **Other platforms**: NVIDIA GPU recommended for faster-whisper ASR (falls back to CPU)
 - Internet connection on first run to download Supertonic TTS model assets
 
 ### Python Packages
 All dependencies are in `backend/requirements.txt`:
 - `fastapi`, `uvicorn` — Web server
 - `mysql-connector-python` — Database driver
-- `faster-whisper` — Arabic ASR
+- `mlx-whisper` (Apple Silicon) / `faster-whisper` (other platforms) — Arabic ASR
+- `av` (PyAV) — decodes browser audio (webm/opus) without an ffmpeg install
 - `supertonic` — Arabic TTS
 - `sqlglot` — SQL parsing and validation
 - `num2words` — Number-to-Arabic-words conversion
@@ -132,10 +134,10 @@ All dependencies are in `backend/requirements.txt`:
    - Create a database: `CREATE DATABASE arabic_voice_assistant_db;`
    - For data upload feature, the MySQL user needs `CREATE DATABASE` and `DROP DATABASE` privileges.
 
-5. **Install and run Ollama:**
-   - Download from [https://ollama.com/](https://ollama.com/)
-   - Pull a model: `ollama pull qwen3.5:4b` (or any model of your choice)
-   - Ensure Ollama is running on port `11434`
+5. **Set up llama.cpp (Apple Silicon / Metal):**
+   - `llama-cpp-python` is in `requirements.txt`; on Apple Silicon its wheel/build enables Metal by default.
+     If it was built without Metal, reinstall with `CMAKE_ARGS="-DGGML_METAL=on" pip install --force-reinstall --no-cache-dir llama-cpp-python`.
+   - Get an instruct model in **GGUF** format (e.g., a Q4_K_M quant of Qwen or Llama 3.1) and set `LLAMA_MODEL_PATH` to the file.
 
 6. **Copy environment template:**
    ```bash
@@ -158,15 +160,19 @@ DB_PASSWORD=your_password
 DB_NAME=arabic_voice_assistant_db
 
 # ── ASR (Speech Recognition) ──
+ASR_BACKEND=auto             # auto | mlx | faster-whisper
 ASR_MODEL=large-v3-turbo
-ASR_DEVICE=cuda              # or "cpu"
-ASR_COMPUTE_TYPE=int8_float16
+# faster-whisper only (non-Apple):
+ASR_DEVICE=auto              # auto | cuda | cpu
+ASR_COMPUTE_TYPE=default     # e.g. int8_float16 on CUDA, int8 on CPU
 ASR_BEAM_SIZE=5
 
-# ── LLM (Ollama) ──
-OLLAMA_BASE_URL=http://127.0.0.1:11434
-OLLAMA_MODEL=qwen3.5:4b
-OLLAMA_THINK=false
+# ── LLM (llama.cpp + Metal) ──
+LLAMA_MODEL_PATH=~/models/qwen-instruct-q4_k_m.gguf
+LLAMA_N_GPU_LAYERS=-1        # -1 = offload all layers to the Apple GPU
+LLAMA_N_CTX=8192
+LLAMA_MAX_TOKENS=1024
+LLAMA_FLASH_ATTN=true
 
 # ── TTS (Text-to-Speech) ──
 TTS_LANG=ar
@@ -191,12 +197,21 @@ DEBUG=false
 | `DB_USER` | `root` | MySQL username |
 | `DB_PASSWORD` | — | MySQL password |
 | `DB_NAME` | — | Default database name |
-| `ASR_MODEL` | `large-v3-turbo` | faster-whisper model variant |
-| `ASR_DEVICE` | `cuda` | `cuda` for GPU, `cpu` for CPU |
-| `ASR_COMPUTE_TYPE` | `int8_float16` | Quantization type for speed/VRAM tradeoff |
-| `ASR_BEAM_SIZE` | `5` | Beam search width (higher = more accurate, slower) |
-| `OLLAMA_MODEL` | `llama3.1:8b` | Ollama model tag for text-to-SQL |
-| `OLLAMA_THINK` | `false` | Enable/disable model thinking mode |
+| `ASR_BACKEND` | `auto` | `mlx` on Apple Silicon when installed, otherwise `faster-whisper` |
+| `ASR_MODEL` | `large-v3-turbo` | Whisper size (`tiny`…`large-v3`, `large-v3-turbo`) |
+| `ASR_MLX_MODEL` | from `ASR_MODEL` | Override MLX weights (HF repo or local dir) |
+| `ASR_DEVICE` | `auto` | faster-whisper only: `cuda` or `cpu` |
+| `ASR_COMPUTE_TYPE` | `default` | faster-whisper only: quantization type |
+| `ASR_BEAM_SIZE` | `5` | faster-whisper only (mlx-whisper decodes greedily) |
+| `LLAMA_MODEL_PATH` | — | Path to the local `.gguf` model file (required) |
+| `LLAMA_N_GPU_LAYERS` | `-1` | Layers offloaded to Metal GPU (`-1` = all, `0` = CPU only) |
+| `LLAMA_N_CTX` | `8192` | Context window (must fit schema + prompt) |
+| `LLAMA_N_BATCH` | `512` | Prompt-processing batch size |
+| `LLAMA_N_THREADS` | auto | CPU threads (`0`/unset = llama.cpp default) |
+| `LLAMA_MAX_TOKENS` | `1024` | Max tokens generated per response |
+| `LLAMA_FLASH_ATTN` | `true` | Flash attention (supported on Metal) |
+| `LLAMA_CHAT_FORMAT` | from GGUF | Override chat template (e.g. `chatml`, `llama-3`) |
+| `LLAMA_VERBOSE` | `false` | llama.cpp native logging |
 | `SQL_MAX_RETRIES` | `2` | Max LLM retry attempts on failed/empty queries |
 | `SQL_MAX_RESULT_ROWS` | `200` | Max rows returned per query |
 | `SQL_MAX_EXPORT_ROWS` | `20000` | Max rows in CSV export |
@@ -207,7 +222,7 @@ DEBUG=false
 
 ## Usage
 
-1. **Start Ollama** and ensure your model is available.
+1. **Set `LLAMA_MODEL_PATH`** to your local GGUF model (loaded in-process at startup; no separate server).
 
 2. **Run model prestart checks:**
    ```bash
@@ -312,9 +327,10 @@ python -m pytest backend/tests/ -v --tb=short
   - Ensure MySQL server is running
   - For data upload: verify the user has `CREATE DATABASE` privileges
 
-- **Ollama not responding:**
-  - Ensure Ollama is running: `ollama list`
-  - Check `OLLAMA_BASE_URL` matches the Ollama server address
+- **LLM not loading / slow:**
+  - Check `LLAMA_MODEL_PATH` points to an existing `.gguf` file
+  - Run `python backend/prestart_model_check.py`; it warns if llama.cpp was built without Metal
+  - Set `LLAMA_VERBOSE=true` and look for `ggml_metal_init` / layers offloaded to GPU in the logs
 
 - **ASR model download fails:**
   - Run `python backend/prestart_model_check.py --allow-download` with internet access

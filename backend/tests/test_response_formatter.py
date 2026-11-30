@@ -93,3 +93,30 @@ def test_none_value_formatted():
     columns = ["salary"]
     response = format_response(results, columns)
     assert "غير محدد" in response
+
+
+# ── numerals_to_arabic_words / decimal reading ──
+
+from decimal import Decimal
+
+from response_formatter import _format_value, numerals_to_arabic_words
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("و12000 درهم", "واثنا عشر ألف درهم"),  # Arabic prefix glued to digits
+        ("ل25 موظفاً", "لخمسة و عشرون موظفاً"),
+        ("العدد 5000, ثم", "العدد خمسة آلاف, ثم"),  # trailing comma preserved
+        ("القيم 1,500 و 3", "القيم ألف و خمسمائة و ثلاثة"),  # thousands separator
+        ("بـ12.5 ريال", "بـاثنا عشر فاصلة خمسة ريال"),
+    ],
+)
+def test_numerals_to_arabic_words(text, expected):
+    assert numerals_to_arabic_words(text) == expected
+
+
+def test_decimal_values_read_with_fasila():
+    assert _format_value(Decimal("8500.50")) == "ثمانية آلاف و خمسمائة فاصلة خمسة"
+    assert _format_value(-2.5) == "سالب اثنان فاصلة خمسة"
+    assert _format_value(Decimal("9900.00")) == "تسعة آلاف و تسعمائة"
