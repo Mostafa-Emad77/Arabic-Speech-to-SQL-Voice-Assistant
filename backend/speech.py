@@ -21,7 +21,6 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16000
-_FALLBACK_TEXT = "لم أتمكن من فهم الكلام"
 
 # Hugging Face repos for MLX-converted Whisper weights
 _MLX_MODEL_REPOS = {
@@ -129,13 +128,14 @@ def initialize_asr_model() -> Transcriber | None:
 
 
 def transcribe_audio(transcriber: Transcriber | None, audio_file: str) -> str:
+    """Return the transcript, or "" when nothing could be recognized (caller reports the error)."""
     try:
         if transcriber is None:
-            return _FALLBACK_TEXT
+            return ""
 
         audio = decode_audio(audio_file)
         if audio.size == 0:
-            return _FALLBACK_TEXT
+            return ""
 
         with _asr_lock:
             if transcriber.backend == "mlx":
@@ -149,7 +149,7 @@ def transcribe_audio(transcriber: Transcriber | None, audio_file: str) -> str:
                 segments, _ = transcriber.model.transcribe(audio, language="ar", beam_size=beam_size)
                 text = " ".join(segment.text.strip() for segment in segments if segment.text).strip()
 
-        return text or _FALLBACK_TEXT
+        return text
     except Exception as e:
         logger.error("Error in transcription: %s", e)
-        return _FALLBACK_TEXT
+        return ""
