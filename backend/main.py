@@ -6,10 +6,22 @@ import json
 import logging
 import os
 import re
+import secrets
 import tempfile
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = BASE_DIR.parent
+FRONTEND_DIR = PROJECT_ROOT / "frontend"
+FRONTEND_FILE = FRONTEND_DIR / "index.html"
+
+# Load .env before importing modules that read settings at import time
+load_dotenv(PROJECT_ROOT / ".env")
 
 LOG_LEVEL_NAME = os.getenv("LOG_LEVEL", "INFO").upper()
 LOG_LEVEL = getattr(logging, LOG_LEVEL_NAME, logging.INFO)
@@ -20,21 +32,18 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 import arabic_voice_assistant as ava
-from dotenv import load_dotenv
 from fastapi import FastAPI, Form, Request, UploadFile, File
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from data_upload import create_database_from_files, drop_temp_database
+from database import db_lock
 from security import load_security_config, sanitize_user_prompt, validate_user_prompt
 
-BASE_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = BASE_DIR.parent
-FRONTEND_DIR = PROJECT_ROOT / "frontend"
-FRONTEND_FILE = FRONTEND_DIR / "index.html"
-
-load_dotenv(PROJECT_ROOT / ".env")
+# SQL the server generated, keyed by an opaque token, so /export_csv only re-runs
+# queries this app produced instead of arbitrary SQL sent by a client.
+_EXPORT_TOKENS_MAX = 200
 
 
 def _build_test_metadata(results: list[tuple[Any, ...]]) -> dict[str, Any]:
@@ -53,12 +62,7 @@ def _build_runtime_state() -> dict[str, Any]:
 
     logger.info("Loading ASR, LLM and TTS models...")
     transcriber, tts_processor, tts_model = ava.initialize_models()
-    db_connection = ava.connect_to_db(
-        host=os.getenv("DB_HOST"),
-        user=os.getenv("DB_USER"),
-        password=os.getenv("DB_PASSWORD"),
-        database=os.getenv("DB_NAME"),
-    )
+    db_connection = ava.connect_to_db()
 
     if db_connection:
         db_schema = ava.get_db_schema(db_connection)
@@ -80,7 +84,30 @@ def _build_runtime_state() -> dict[str, Any]:
         "data_source": "demo",
         "temp_db_name": None,
         "table_names": [],
+        "export_tokens": OrderedDict(),
     }
+
+
+def _register_export(runtime: dict[str, Any], sql_query: str) -> str:
+    token = secrets.token_urlsafe(16)
+    tokens: OrderedDict = runtime["export_tokens"]
+    tokens[token] = sql_query
+    while len(tokens) > _EXPORT_TOKENS_MAX:
+        tokens.popitem(last=False)
+    return token
+
+
+def _swap_connection(runtime: dict[str, Any], **new_state: Any) -> None:
+    """Replace the active DB connection; waits for any in-flight query to finish first."""
+    with db_lock:
+        old_conn = runtime.get("db_connection")
+        runtime.update(new_state)
+        runtime["export_tokens"].clear()  # old SQL targets the old database
+        if old_conn and old_conn is not runtime.get("db_connection"):
+            try:
+                old_conn.close()
+            except Exception:
+                pass
 
 
 @asynccontextmanager
@@ -131,30 +158,37 @@ def _execute_query_with_metadata(sql_query: str, runtime: dict[str, Any]) -> tup
 def _run_query_pipeline(
     arabic_text: str, runtime: dict[str, Any]
 ) -> tuple[str, list[tuple[Any, ...]] | None, list[str] | None, dict[str, Any]]:
+    """Generate and run SQL, retrying only when generation or execution fails.
+
+    An empty result is a valid answer ("no matching rows") and is not retried.
+    After a DB error, the failed SQL and the error are fed back to the LLM so the
+    retry can correct the query instead of regenerating it blindly.
+    """
     max_retries = runtime["security_config"].max_sql_retries
     sql_query = ""
     results: list[tuple[Any, ...]] | None = None
     column_names: list[str] | None = None
     metadata: dict[str, Any] = {}
+    last_failed_sql: str | None = None
+    last_error: str | None = None
 
     for attempt in range(max_retries + 1):
         try:
-            sql_query = ava.text_to_sql(arabic_text, runtime["db_schema"])
-        except RuntimeError:
-            if attempt < max_retries:
-                logger.warning("SQL generation failed on attempt %d/%d, retrying...", attempt + 1, max_retries + 1)
-                continue
-            raise ValueError("Failed to generate a valid SQL query.")
+            candidate = ava.text_to_sql(arabic_text, runtime["db_schema"], last_failed_sql, last_error)
+        except RuntimeError as e:
+            logger.warning("SQL generation failed on attempt %d/%d: %s", attempt + 1, max_retries + 1, e)
+            continue
 
+        sql_query = candidate
         results, column_names, metadata = _execute_query_with_metadata(sql_query, runtime)
-
-        if results is not None and len(results) > 0:
+        if results is not None:
             break
 
-        if attempt < max_retries:
-            reason = "empty results" if results is not None else "DB execution failed"
-            logger.warning("Query returned %s on attempt %d/%d, retrying...", reason, attempt + 1, max_retries + 1)
+        last_failed_sql, last_error = sql_query, metadata.get("error") or "Query execution failed."
+        logger.warning("Query failed on attempt %d/%d: %s", attempt + 1, max_retries + 1, last_error)
 
+    if not sql_query:
+        raise ValueError("Failed to generate a valid SQL query.")
     return sql_query, results, column_names, metadata
 
 
@@ -165,7 +199,10 @@ def _stream_pipeline(arabic_text: str, runtime: dict[str, Any]):
         yield f"data: {json.dumps({'type': 'error', 'error': str(e)})}\n\n"
         return
 
-    yield f"data: {json.dumps({'type': 'sql', 'input': arabic_text, 'sql': sql_query, 'metadata': metadata})}\n\n"
+    metadata = {k: v for k, v in metadata.items() if k != "error"}
+    if metadata.get("csv_export_available"):
+        metadata["export_token"] = _register_export(runtime, sql_query)
+    yield f"data: {json.dumps({'type': 'sql', 'input': arabic_text, 'sql': sql_query, 'metadata': metadata}, default=str)}\n\n"
 
     for chunk in ava.generate_natural_response_stream(arabic_text, results, column_names, metadata):
         yield f"data: {json.dumps({'type': 'chunk', 'text': chunk})}\n\n"
@@ -216,6 +253,10 @@ def process_audio(request: Request, audio: str = Form("")):
         temp_path = temp_file.name
 
         arabic_text = sanitize_user_prompt(ava.transcribe_audio(runtime["transcriber"], temp_path))
+        if not arabic_text:
+            return JSONResponse(
+                {"error": "لم أتمكن من فهم الكلام. حاول التحدث بوضوح أو اكتب سؤالك."}, status_code=422
+            )
 
         is_prompt_safe, prompt_error = validate_user_prompt(arabic_text, runtime["security_config"])
         if not is_prompt_safe:
@@ -253,11 +294,11 @@ def text_to_speech(request: Request, text: str = Form("")):
 
 
 @app.post("/export_csv")
-def export_csv(request: Request, sql: str = Form("")):
+def export_csv(request: Request, token: str = Form("")):
     runtime = _runtime(request)
-    sql_query = sql.strip()
+    sql_query = runtime["export_tokens"].get(token.strip())
     if not sql_query:
-        return JSONResponse({"error": "No SQL query received"}, status_code=400)
+        return JSONResponse({"error": "انتهت صلاحية رابط التصدير. أعد طرح السؤال ثم حاول مجدداً."}, status_code=404)
 
     is_safe, validation_error = ava.validate_read_only_sql(sql_query)
     if not is_safe:
@@ -373,28 +414,24 @@ async def upload_data(request: Request, files: list[UploadFile] = File(...)):
             file_data.append((f.filename or "data.csv", content))
 
         async with request.app.state.runtime_lock:
-            # Always close old connection first, then drop its database
-            old_conn = runtime.get("db_connection")
-            if old_conn:
-                try:
-                    old_conn.close()
-                except Exception:
-                    pass
-
-            old_temp = runtime.get("temp_db_name")
-            if old_temp:
-                await asyncio.to_thread(drop_temp_database, old_temp)
-
+            # Build the new database first; if this fails the current data stays usable
             connection, db_name, schema_string, table_names = await asyncio.to_thread(
                 create_database_from_files, file_data
             )
 
-            runtime["db_connection"] = connection
-            runtime["db_schema"] = schema_string
-            runtime["test_mode"] = False
-            runtime["data_source"] = "uploaded"
-            runtime["temp_db_name"] = db_name
-            runtime["table_names"] = table_names
+            old_temp = runtime.get("temp_db_name")
+            await asyncio.to_thread(
+                _swap_connection,
+                runtime,
+                db_connection=connection,
+                db_schema=schema_string,
+                test_mode=False,
+                data_source="uploaded",
+                temp_db_name=db_name,
+                table_names=table_names,
+            )
+            if old_temp:
+                await asyncio.to_thread(drop_temp_database, old_temp)
 
         logger.info("User uploaded %d file(s), created DB '%s' with tables: %s", len(files), db_name, table_names)
 
@@ -416,27 +453,7 @@ async def reset_data(request: Request):
     runtime = _runtime(request)
 
     async with request.app.state.runtime_lock:
-        # Always close old connection first, then drop its database
-        old_conn = runtime.get("db_connection")
-        if old_conn:
-            try:
-                old_conn.close()
-            except Exception:
-                pass
-
-        temp_db = runtime.get("temp_db_name")
-        if temp_db:
-            await asyncio.to_thread(drop_temp_database, temp_db)
-
-        # Reconnect to demo database
-        db_connection = await asyncio.to_thread(
-            ava.connect_to_db,
-            host=os.getenv("DB_HOST"),
-            user=os.getenv("DB_USER"),
-            password=os.getenv("DB_PASSWORD"),
-            database=os.getenv("DB_NAME"),
-        )
-
+        db_connection = await asyncio.to_thread(ava.connect_to_db)
         if db_connection:
             db_schema = await asyncio.to_thread(ava.get_db_schema, db_connection)
             test_mode = False
@@ -444,12 +461,19 @@ async def reset_data(request: Request):
             db_schema = ava.example_db_schema
             test_mode = True
 
-        runtime["db_connection"] = db_connection
-        runtime["db_schema"] = db_schema
-        runtime["test_mode"] = test_mode
-        runtime["data_source"] = "demo"
-        runtime["temp_db_name"] = None
-        runtime["table_names"] = []
+        old_temp = runtime.get("temp_db_name")
+        await asyncio.to_thread(
+            _swap_connection,
+            runtime,
+            db_connection=db_connection,
+            db_schema=db_schema,
+            test_mode=test_mode,
+            data_source="demo",
+            temp_db_name=None,
+            table_names=[],
+        )
+        if old_temp:
+            await asyncio.to_thread(drop_temp_database, old_temp)
 
     logger.info("Reset to demo database")
     return {"success": True, "source": "demo", "message": "تم الرجوع إلى البيانات التجريبية"}

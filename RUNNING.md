@@ -32,23 +32,37 @@ If the prestart check reports that llama.cpp has no Metal offload, rebuild it:
 CMAKE_ARGS="-DGGML_METAL=on" pip install --force-reinstall --no-cache-dir llama-cpp-python
 ```
 
-### 3) Configure `.env`
+### 3) Load demo data and create a read-only user
 
-```env
-LLAMA_MODEL_PATH=~/models/your-instruct-model-q4_k_m.gguf
-LLAMA_N_GPU_LAYERS=-1
-ASR_BACKEND=auto
-ASR_MODEL=large-v3-turbo
+```bash
+mysql -u root -e "CREATE DATABASE IF NOT EXISTS arabic_voice_assistant_db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+mysql -u root arabic_voice_assistant_db < backend/sql/demo_seed.sql
+
+# Generated SQL runs as this SELECT-only user, so the database itself refuses writes
+mysql -u root -e "
+CREATE USER IF NOT EXISTS 'faheem_ro'@'localhost' IDENTIFIED BY 'choose-a-password';
+GRANT SELECT, SHOW VIEW ON \`arabic_voice_assistant_db\`.* TO 'faheem_ro'@'localhost';
+GRANT SELECT, SHOW VIEW ON \`faheem\\_upload\\_%\`.* TO 'faheem_ro'@'localhost';"
 ```
 
-### 4) Start the backend
+### 4) Configure `.env`
+
+Copy `.env.example` to `.env`, then set at least:
+
+```env
+LLAMA_MODEL_PATH=~/models/Qwen2.5-7B-Instruct-Q4_K_M.gguf
+DB_READONLY_USER=faheem_ro
+DB_READONLY_PASSWORD=choose-a-password
+```
+
+### 5) Start the backend
 
 ```bash
 python backend/prestart_model_check.py --allow-download
 python backend/main.py
 ```
 
-### 5) Open the app
+### 6) Open the app
 - http://127.0.0.1:5000 (allow microphone access in the browser)
 
 ---

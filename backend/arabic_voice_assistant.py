@@ -10,7 +10,7 @@ from database import (
 )
 from response_formatter import format_response
 from speech import initialize_asr_model, transcribe_audio
-from sql_engine import load_llm, generate_natural_response, generate_natural_response_stream, text_to_sql
+from sql_engine import load_llm, generate_natural_response_stream, text_to_sql
 from tts_engine import generate_speech_for_web, initialize_local_arabic_tts
 
 __all__ = [
@@ -18,7 +18,6 @@ __all__ = [
     "example_db_schema",
     "execute_query_with_metadata",
     "format_response",
-    "generate_natural_response",
     "generate_natural_response_stream",
     "generate_speech_for_web",
     "get_db_schema",

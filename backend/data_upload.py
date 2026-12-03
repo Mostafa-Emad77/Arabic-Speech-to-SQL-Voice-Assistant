@@ -11,8 +11,9 @@ import uuid
 from io import BytesIO
 from typing import Any
 
-import mysql.connector
 import pandas as pd
+
+from database import get_db_schema, open_connection
 
 logger = logging.getLogger(__name__)
 
@@ -22,13 +23,9 @@ MAX_FILES = 10
 TEMP_DB_PREFIX = "faheem_upload"
 
 
-def _get_admin_connection() -> Any:
-    """Connect to MySQL without selecting a specific database."""
-    return mysql.connector.connect(
-        host=os.getenv("DB_HOST", "localhost"),
-        user=os.getenv("DB_USER", "root"),
-        password=os.getenv("DB_PASSWORD", ""),
-    )
+def _get_admin_connection(database: str | None = None) -> Any:
+    """Privileged connection (DB_USER) for CREATE/DROP DATABASE and loading data."""
+    return open_connection(database, readonly=False)
 
 
 def _sanitize_name(name: str) -> str:
@@ -62,17 +59,10 @@ def _infer_mysql_type(series: pd.Series) -> str:
         return "TINYINT(1)"
 
     if pd.api.types.is_datetime64_any_dtype(dtype):
+        values = series.dropna()
+        if not values.empty and (values == values.dt.normalize()).all():
+            return "DATE"
         return "DATETIME"
-
-    # Try to detect dates in object columns
-    if dtype == object:
-        sample = series.dropna().head(20)
-        if not sample.empty:
-            try:
-                pd.to_datetime(sample)
-                return "DATE"
-            except (ValueError, TypeError):
-                pass
 
     # Default: VARCHAR with length based on max observed
     max_len = series.astype(str).str.len().max()
@@ -83,6 +73,58 @@ def _infer_mysql_type(series: pd.Series) -> str:
     if max_len <= 255:
         return f"VARCHAR({max(max_len + 20, 50)})"
     return "TEXT"
+
+
+# Tried in order; a format is used only if it parses every non-empty value in the column.
+# Day-first comes before month-first, as is usual in Arabic-speaking countries.
+_DATE_FORMATS = (
+    "%Y-%m-%d",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y/%m/%d",
+    "%d/%m/%Y",
+    "%d-%m-%Y",
+    "%d.%m.%Y",
+    "%d/%m/%Y %H:%M",
+    "%m/%d/%Y",
+)
+_LOOKS_LIKE_DATE = re.compile(r"^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}")
+
+
+def _convert_date_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Turn text columns that hold dates into real datetimes so MySQL gets valid values."""
+    for col in df.columns:
+        series = df[col]
+        if not (pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series)):
+            continue
+        values = series.dropna().astype(str).str.strip()
+        values = values[values != ""]
+        if values.empty or not values.str.match(_LOOKS_LIKE_DATE).all():
+            continue
+        for fmt in _DATE_FORMATS:
+            parsed = pd.to_datetime(values, format=fmt, errors="coerce")
+            if parsed.notna().all():
+                df[col] = pd.to_datetime(series.astype(str).str.strip(), format=fmt, errors="coerce")
+                break
+    return df
+
+
+def _rows_for_insert(df: pd.DataFrame) -> list[list[Any]]:
+    """Convert a DataFrame to plain Python rows: NaN/NaT → None, Timestamp → datetime."""
+    rows = []
+    for row in df.astype(object).itertuples(index=False, name=None):
+        clean = []
+        for value in row:
+            if value is None or (not isinstance(value, str) and pd.isna(value)):
+                clean.append(None)
+            elif isinstance(value, pd.Timestamp):
+                clean.append(value.to_pydatetime())
+            elif hasattr(value, "item"):  # numpy scalar
+                clean.append(value.item())
+            else:
+                clean.append(value)
+        rows.append(clean)
+    return rows
 
 
 def _parse_file(filename: str, content: bytes) -> pd.DataFrame:
@@ -114,7 +156,7 @@ def _parse_file(filename: str, content: bytes) -> pd.DataFrame:
             seen[col] = 1
             deduped.append(col)
     df.columns = deduped
-    return df
+    return _convert_date_columns(df)
 
 
 def drop_temp_database(db_name: str) -> None:
@@ -160,67 +202,66 @@ def create_database_from_files(
         if len(content) > MAX_FILE_SIZE_MB * 1024 * 1024:
             raise ValueError(f"الملف {filename} يتجاوز {MAX_FILE_SIZE_MB} ميجابايت")
 
+    # Parse everything up front so bad files fail before any database is created
+    parsed = [(filename, _parse_file(filename, content)) for filename, content in files]
+
     # Generate a unique temp DB name
     db_name = f"{TEMP_DB_PREFIX}_{uuid.uuid4().hex[:8]}"
 
-    # Create the database
     admin_conn = _get_admin_connection()
-    admin_cursor = admin_conn.cursor()
-    admin_cursor.execute(f"CREATE DATABASE `{db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
-    admin_conn.commit()
-    admin_cursor.close()
-    admin_conn.close()
+    try:
+        admin_cursor = admin_conn.cursor()
+        admin_cursor.execute(f"CREATE DATABASE `{db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+        admin_cursor.close()
+    finally:
+        admin_conn.close()
 
-    # Connect to the new database
-    connection = mysql.connector.connect(
-        host=os.getenv("DB_HOST", "localhost"),
-        user=os.getenv("DB_USER", "root"),
-        password=os.getenv("DB_PASSWORD", ""),
-        database=db_name,
-    )
-    cursor = connection.cursor()
+    try:
+        table_names = _load_tables(db_name, parsed)
+        # Queries run on a read-only connection when DB_READONLY_USER is configured
+        connection = open_connection(db_name, readonly=True)
+    except Exception:
+        # Don't leave a half-built database behind
+        drop_temp_database(db_name)
+        raise
 
-    table_names: list[str] = []
-    schema_parts: list[str] = []
-
-    for filename, content in files:
-        df = _parse_file(filename, content)
-        table_name = _sanitize_name(filename)
-
-        # Avoid duplicate table names
-        base_name = table_name
-        counter = 1
-        while table_name in table_names:
-            table_name = f"{base_name}_{counter}"
-            counter += 1
-        table_names.append(table_name)
-
-        # Build CREATE TABLE
-        col_defs: list[str] = []
-        for col in df.columns:
-            mysql_type = _infer_mysql_type(df[col])
-            col_defs.append(f"    `{col}` {mysql_type}")
-
-        create_sql = f"CREATE TABLE `{table_name}` (\n" + ",\n".join(col_defs) + "\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"
-        cursor.execute(create_sql)
-        schema_parts.append(create_sql)
-
-        # Insert data in batches
-        if not df.empty:
-            cols = ", ".join(f"`{c}`" for c in df.columns)
-            placeholders = ", ".join(["%s"] * len(df.columns))
-            insert_sql = f"INSERT INTO `{table_name}` ({cols}) VALUES ({placeholders})"
-
-            # Convert NaN to None for MySQL
-            data = df.where(df.notna(), None).values.tolist()
-            batch_size = 1000
-            for i in range(0, len(data), batch_size):
-                batch = data[i:i + batch_size]
-                cursor.executemany(insert_sql, batch)
-
-        connection.commit()
-        logger.info("Created table '%s' with %d rows from '%s'", table_name, len(df), filename)
-
-    cursor.close()
-    schema_string = "\n\n".join(schema_parts)
+    schema_string = get_db_schema(connection)
     return connection, db_name, schema_string, table_names
+
+
+def _load_tables(db_name: str, parsed: list[tuple[str, pd.DataFrame]]) -> list[str]:
+    connection = _get_admin_connection(db_name)
+    cursor = connection.cursor()
+    table_names: list[str] = []
+    try:
+        for filename, df in parsed:
+            table_name = _sanitize_name(filename)
+
+            # Avoid duplicate table names
+            base_name = table_name
+            counter = 1
+            while table_name in table_names:
+                table_name = f"{base_name}_{counter}"
+                counter += 1
+            table_names.append(table_name)
+
+            col_defs = [f"    `{col}` {_infer_mysql_type(df[col])}" for col in df.columns]
+            create_sql = (
+                f"CREATE TABLE `{table_name}` (\n" + ",\n".join(col_defs) + "\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"
+            )
+            cursor.execute(create_sql)
+
+            if not df.empty:
+                cols = ", ".join(f"`{c}`" for c in df.columns)
+                placeholders = ", ".join(["%s"] * len(df.columns))
+                insert_sql = f"INSERT INTO `{table_name}` ({cols}) VALUES ({placeholders})"
+                data = _rows_for_insert(df)
+                batch_size = 1000
+                for i in range(0, len(data), batch_size):
+                    cursor.executemany(insert_sql, data[i:i + batch_size])
+
+            logger.info("Created table '%s' with %d rows from '%s'", table_name, len(df), filename)
+        return table_names
+    finally:
+        cursor.close()
+        connection.close()

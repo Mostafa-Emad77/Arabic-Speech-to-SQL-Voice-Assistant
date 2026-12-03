@@ -1,5 +1,6 @@
 import logging
 import os
+import queue
 import re
 import threading
 from pathlib import Path
@@ -126,48 +127,81 @@ def generate_resp(messages: list[dict[str, str]]) -> str:
     return content
 
 
-def generate_resp_stream(messages: list[dict[str, str]]) -> Iterator[str]:
+_STREAM_END = object()
+
+
+def _raw_stream(messages: list[dict[str, str]]) -> Iterator[str]:
+    """Yield completion deltas produced by a worker thread that owns the model lock.
+
+    The lock is held only while tokens are being generated, never while waiting for the
+    HTTP client to read them, so a slow client can't block other users. If the consumer
+    goes away (client disconnect), generation is cancelled at the next token.
+    """
     llm = _require_llm()
-    try:
-        with _llm_lock:
-            in_think = False
-            pending = ""
-            for part in llm.create_chat_completion(messages=messages, stream=True, **_generation_options()):
-                delta = part.get("choices", [{}])[0].get("delta", {}).get("content")
-                if not delta:
-                    continue
-                pending += delta
-                # Filter <think>…</think> spans that may be split across tokens
-                while pending:
-                    if in_think:
-                        end = pending.lower().find("</think>")
-                        if end < 0:
-                            pending = pending[-8:]  # keep a tail in case the tag is split
-                            break
-                        pending = pending[end + len("</think>"):].lstrip()
-                        in_think = False
-                    else:
-                        start = pending.lower().find("<think>")
-                        if start >= 0:
-                            if start:
-                                yield pending[:start]
-                            pending = pending[start + len("<think>"):]
-                            in_think = True
-                            continue
-                        # Hold back a possible partial "<think" at the end
-                        lt = pending.rfind("<")
-                        if lt >= 0 and "<think>".startswith(pending[lt:].lower()):
-                            if lt:
-                                yield pending[:lt]
-                            pending = pending[lt:]
-                        else:
-                            yield pending
-                            pending = ""
+    out: queue.Queue = queue.Queue()
+    cancel = threading.Event()
+
+    def worker() -> None:
+        try:
+            with _llm_lock:
+                for part in llm.create_chat_completion(messages=messages, stream=True, **_generation_options()):
+                    if cancel.is_set():
                         break
-            if pending and not in_think:
-                yield pending
-    except Exception as exc:
-        raise RuntimeError(f"llama.cpp streaming completion failed: {exc}") from exc
+                    delta = part.get("choices", [{}])[0].get("delta", {}).get("content")
+                    if delta:
+                        out.put(delta)
+        except Exception as exc:  # forwarded to the consumer
+            out.put(exc)
+        finally:
+            out.put(_STREAM_END)
+
+    threading.Thread(target=worker, name="llm-stream", daemon=True).start()
+    try:
+        while True:
+            item = out.get()
+            if item is _STREAM_END:
+                return
+            if isinstance(item, Exception):
+                raise RuntimeError(f"llama.cpp streaming completion failed: {item}") from item
+            yield item
+    finally:
+        cancel.set()
+
+
+def generate_resp_stream(messages: list[dict[str, str]]) -> Iterator[str]:
+    in_think = False
+    pending = ""
+    for delta in _raw_stream(messages):
+        pending += delta
+        # Filter <think>…</think> spans that may be split across tokens
+        while pending:
+            if in_think:
+                end = pending.lower().find("</think>")
+                if end < 0:
+                    pending = pending[-8:]  # keep a tail in case the tag is split
+                    break
+                pending = pending[end + len("</think>"):].lstrip()
+                in_think = False
+            else:
+                start = pending.lower().find("<think>")
+                if start >= 0:
+                    if start:
+                        yield pending[:start]
+                    pending = pending[start + len("<think>"):]
+                    in_think = True
+                    continue
+                # Hold back a possible partial "<think" at the end
+                lt = pending.rfind("<")
+                if lt >= 0 and "<think>".startswith(pending[lt:].lower()):
+                    if lt:
+                        yield pending[:lt]
+                    pending = pending[lt:]
+                else:
+                    yield pending
+                    pending = ""
+                break
+    if pending and not in_think:
+        yield pending
 
 
 def _schema_table_names(db_schema: str) -> set[str]:
@@ -276,20 +310,38 @@ def _post_process_sql(sql_query: str, db_schema: str) -> str:
     return _repair_only_full_group_by(repaired)
 
 
-def get_sql_query(db_schema: str, arabic_query: str) -> str:
-    enhanced_system_message = (
-        system_message
-        + "\n"
-        + "Additional SQL style constraints:\n"
-        + "- Generate exactly one SELECT statement.\n"
-        + "- Prefer explicit JOIN conditions when multiple tables are used.\n"
-        + "- Use LIMIT only when the user asks for top/first/few records or when ordering by rank.\n"
-        + "- Never use aggregate functions (COUNT, SUM, AVG, MIN, MAX) in ORDER BY without a GROUP BY clause.\n"
-        + "- Always include GROUP BY when mixing aggregate and non-aggregate columns in SELECT.\n"
-        + "- For 'lowest/highest/top/bottom N' queries, use ORDER BY column ASC/DESC LIMIT N. Never use nested subqueries like WHERE x < (SELECT MIN(x) ...).\n"
-        + "- Keep queries simple and flat. Avoid deeply nested subqueries when ORDER BY + LIMIT achieves the same result."
-    )
+_SQL_STYLE_RULES = (
+    "\n"
+    "Additional SQL style constraints:\n"
+    "- Generate exactly one SELECT statement.\n"
+    "- Prefer explicit JOIN conditions when multiple tables are used; follow the REFERENCES clauses in the schema.\n"
+    "- Use the sample rows in the schema to see what each column actually contains (names vs IDs, value formats).\n"
+    "- Use LIMIT only when the user asks for top/first/few records or when ordering by rank.\n"
+    "- Never use aggregate functions (COUNT, SUM, AVG, MIN, MAX) in ORDER BY without a GROUP BY clause.\n"
+    "- Always include GROUP BY when mixing aggregate and non-aggregate columns in SELECT.\n"
+    "- For 'lowest/highest/top/bottom N' queries, use ORDER BY column ASC/DESC LIMIT N. "
+    "Never use nested subqueries like WHERE x < (SELECT MIN(x) ...).\n"
+    "- Keep queries simple and flat. Avoid deeply nested subqueries when ORDER BY + LIMIT achieves the same result."
+)
 
+
+def _extract_sql(response: str) -> str:
+    match = re.search(r"```(?:sql)?\s*(.*?)\s*```", response, re.DOTALL | re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    sql_match = re.search(r"\b(SELECT|WITH)\b.*?;", response, re.DOTALL | re.IGNORECASE)
+    if sql_match:
+        return sql_match.group(0).strip()
+    # The prompt ends with an opening ```SQL fence, so the model may only emit the closing one
+    return re.sub(r"^```(?:sql)?|```$", "", response.strip(), flags=re.IGNORECASE).strip()
+
+
+def get_sql_query(
+    db_schema: str,
+    arabic_query: str,
+    previous_sql: str | None = None,
+    previous_error: str | None = None,
+) -> str:
     instruction_message = "\n".join(
         [
             "## DB-Schema:",
@@ -303,25 +355,34 @@ def get_sql_query(db_schema: str, arabic_query: str) -> str:
     )
 
     messages = [
-        {"role": "system", "content": enhanced_system_message},
+        {"role": "system", "content": system_message + _SQL_STYLE_RULES},
         {"role": "user", "content": instruction_message},
     ]
+    if previous_sql and previous_error:
+        # Self-correction: show the model its failed query and the database error
+        messages += [
+            {"role": "assistant", "content": f"```sql\n{previous_sql}\n```"},
+            {
+                "role": "user",
+                "content": (
+                    f"That query failed with this error:\n{previous_error}\n\n"
+                    "Fix the query using only tables and columns from the schema. Return only the corrected SQL."
+                ),
+            },
+        ]
 
     response = generate_resp(messages)
-
-    match = re.search(r"```sql\s*(.*?)\s*```", response, re.DOTALL | re.IGNORECASE)
-    if match:
-        return _post_process_sql(match.group(1).strip(), db_schema)
-
-    sql_match = re.search(r"SELECT.*?;", response, re.DOTALL | re.IGNORECASE)
-    if sql_match:
-        return _post_process_sql(sql_match.group(0).strip(), db_schema)
-    return _post_process_sql(response.strip(), db_schema)
+    return _post_process_sql(_extract_sql(response), db_schema)
 
 
-def text_to_sql(text: str, db_schema: str) -> str:
-    logger.info("Generating SQL query...")
-    query = get_sql_query(db_schema, text)
+def text_to_sql(
+    text: str,
+    db_schema: str,
+    previous_sql: str | None = None,
+    previous_error: str | None = None,
+) -> str:
+    logger.info("Generating SQL query%s...", " (with error feedback)" if previous_error else "")
+    query = get_sql_query(db_schema, text, previous_sql, previous_error)
     is_safe, error = validate_read_only_sql(query)
     if not is_safe:
         raise RuntimeError(f"Generated SQL did not pass safety validation: {error}")
@@ -332,6 +393,8 @@ _NL_SYSTEM = (
     "أنت مساعد عربي. المستخدم طرح سؤالاً على قاعدة بيانات وفيما يلي النتائج. "
     "أجب بجمل طبيعية بالعربية تُلخّص النتيجة مباشرةً، كأنك تُجيب شفهياً. "
     "لا تذكر SQL أو الجداول أو الأعمدة بالاسم. "
+    "استخدم الأسماء والقيم كما وردت في النتائج حرفياً دون ترجمتها أو إعادة صياغتها. "
+    "لا تُضِف وحدات أو عملات أو معلومات غير موجودة في النتائج. "
     "إذا كانت النتائج كثيرة اذكر العدد والقيم البارزة فقط. "
     "أجب بالعربية حصراً."
 )
@@ -339,46 +402,27 @@ _NL_SYSTEM = (
 _LLM_ROW_LIMIT = 30
 
 
-def generate_natural_response(
+def _build_nl_messages(
     arabic_question: str,
-    results: list[tuple[Any, ...]] | None,
+    results: list[tuple[Any, ...]],
     column_names: list[str] | None,
-    metadata: dict[str, Any] | None = None,
-) -> str:
-    from response_formatter import format_response
-
-    if results is None:
-        return "حدث خطأ أثناء تنفيذ الاستعلام."
-    if not results:
-        return "لم أجد أي نتائج لهذا الاستعلام."
-
+    metadata: dict[str, Any] | None,
+) -> list[dict[str, str]]:
     rows = results[:_LLM_ROW_LIMIT]
     header = " | ".join(column_names) if column_names else ""
-    body = "\n".join(
-        " | ".join("—" if v is None else str(v) for v in row)
-        for row in rows
-    )
+    body = "\n".join(" | ".join("—" if v is None else str(v) for v in row) for row in rows)
     data_block = f"{header}\n{body}" if header else body
 
     meta = metadata or {}
     if meta.get("overflow") or len(results) > _LLM_ROW_LIMIT:
-        shown = len(rows)
         total = meta.get("returned_rows", len(results))
         suffix = "+" if meta.get("overflow") else ""
-        data_block += f"\n(يُعرض {shown} من أصل {total}{suffix} صف)"
+        data_block += f"\n(يُعرض {len(rows)} من أصل {total}{suffix} صف)"
 
-    messages = [
+    return [
         {"role": "system", "content": _NL_SYSTEM},
         {"role": "user", "content": f"السؤال: {arabic_question}\n\nالنتائج:\n{data_block}"},
     ]
-
-    try:
-        from response_formatter import numerals_to_arabic_words
-        logger.info("Generating natural language response...")
-        return numerals_to_arabic_words(generate_resp(messages))
-    except Exception:
-        logger.warning("Natural response generation failed, falling back to structured formatter.")
-        return format_response(results, column_names, metadata)
 
 
 def generate_natural_response_stream(
@@ -396,26 +440,8 @@ def generate_natural_response_stream(
         yield "لم أجد أي نتائج لهذا الاستعلام."
         return
 
-    rows = results[:_LLM_ROW_LIMIT]
-    header = " | ".join(column_names) if column_names else ""
-    body = "\n".join(
-        " | ".join("—" if v is None else str(v) for v in row)
-        for row in rows
-    )
-    data_block = f"{header}\n{body}" if header else body
-
-    meta = metadata or {}
-    if meta.get("overflow") or len(results) > _LLM_ROW_LIMIT:
-        shown = len(rows)
-        total = meta.get("returned_rows", len(results))
-        suffix = "+" if meta.get("overflow") else ""
-        data_block += f"\n(يُعرض {shown} من أصل {total}{suffix} صف)"
-
-    messages = [
-        {"role": "system", "content": _NL_SYSTEM},
-        {"role": "user", "content": f"السؤال: {arabic_question}\n\nالنتائج:\n{data_block}"},
-    ]
-
+    messages = _build_nl_messages(arabic_question, results, column_names, metadata)
+    emitted = False
     try:
         logger.info("Generating natural language response (streaming)...")
         # Buffer by word boundaries so a number split across chunks is assembled
@@ -426,9 +452,16 @@ def generate_natural_response_stream(
             last_space = buf.rfind(" ")
             if last_space > 0:
                 safe, buf = buf[: last_space + 1], buf[last_space + 1 :]
+                emitted = True
                 yield numerals_to_arabic_words(safe)
         if buf:
+            emitted = True
             yield numerals_to_arabic_words(buf)
     except Exception:
+        if emitted:
+            # Part of the answer is already on screen; appending the full structured
+            # answer would duplicate it, so stop here.
+            logger.warning("Streaming NL response failed mid-stream; answer is truncated.")
+            return
         logger.warning("Streaming NL response failed, falling back to structured formatter.")
         yield format_response(results, column_names, metadata)

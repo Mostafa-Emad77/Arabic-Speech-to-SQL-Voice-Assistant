@@ -95,7 +95,7 @@
       return;
     }
     suggestionsContainer.innerHTML = items.map(s =>
-      `<button type="button" class="v-chip" data-suggest="${s.query.replace(/"/g, '&quot;')}">${chipSvg} ${s.text}</button>`
+      `<button type="button" class="v-chip" data-suggest="${escapeHtml(s.query)}">${chipSvg} ${escapeHtml(s.text)}</button>`
     ).join('');
     suggestionsContainer.querySelectorAll('.v-chip').forEach((chip) => {
       chip.addEventListener('click', () => {
@@ -441,7 +441,7 @@
           : ''
       }`;
       resultCard.appendChild(note);
-      $('download-csv-btn')?.addEventListener('click', (ev) => downloadCsv(ev.currentTarget, sqlText));
+      $('download-csv-btn')?.addEventListener('click', (ev) => downloadCsv(ev.currentTarget, metadata.export_token || ''));
     }
 
     const audioRow = document.createElement('div');
@@ -458,7 +458,7 @@
     $('play-btn')?.addEventListener('click', (ev) => playTTS(responseText, ev.currentTarget));
   };
 
-  const downloadCsv = async (btn, sqlQuery) => {
+  const downloadCsv = async (btn, exportToken) => {
     if (btn.disabled) return;
 
     const label = btn.querySelector('.label');
@@ -469,7 +469,7 @@
 
     try {
       const body = new FormData();
-      body.append('sql', sqlQuery);
+      body.append('token', exportToken);
       const res = await fetch('/export_csv', { method: 'POST', body });
       if (!res.ok) {
         let err = 'فشل تنزيل الملف.';
@@ -638,7 +638,7 @@
     }
     fileList.innerHTML = selectedFiles.map(f => {
       const sizeMB = (f.size / 1024 / 1024).toFixed(1);
-      return `<div class="upload-file-item"><span>${f.name}</span><span class="file-size">${sizeMB} MB</span></div>`;
+      return `<div class="upload-file-item"><span>${escapeHtml(f.name)}</span><span class="file-size">${sizeMB} MB</span></div>`;
     }).join('');
   };
 
