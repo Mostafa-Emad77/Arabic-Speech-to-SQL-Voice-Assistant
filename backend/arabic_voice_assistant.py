@@ -31,7 +31,7 @@ __all__ = [
 
 def initialize_models() -> tuple[Any, Any | None, Any | None]:
     transcriber = initialize_asr_model()
-    print("Loading Arabic Text-to-SQL model (llama.cpp + Metal)...")
+    print("Loading Arabic Text-to-SQL model (llama.cpp)...")
     load_llm()
     tts_processor, tts_model = initialize_local_arabic_tts()
     return transcriber, tts_processor, tts_model

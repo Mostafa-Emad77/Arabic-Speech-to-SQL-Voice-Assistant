@@ -127,6 +127,25 @@ def initialize_asr_model() -> Transcriber | None:
         return None
 
 
+def _min_rms() -> float:
+    try:
+        return float(os.getenv("ASR_MIN_RMS", "0.002"))  # ≈ -54 dBFS; real speech is far louder
+    except ValueError:
+        return 0.002
+
+
+def is_silent(audio: np.ndarray) -> bool:
+    """True for audio too quiet to contain speech (Whisper invents text for silence)."""
+    return audio.size == 0 or float(np.sqrt(np.mean(np.square(audio)))) < _min_rms()
+
+
+def _is_no_speech(no_speech_prob: float | None, avg_logprob: float | None) -> bool:
+    """Whisper's own silence rule (no_speech_prob > 0.6 and low confidence), plus a near-certain cutoff."""
+    nsp = no_speech_prob or 0.0
+    logprob = avg_logprob if avg_logprob is not None else 0.0
+    return (nsp > 0.6 and logprob < -1.0) or nsp > 0.9
+
+
 def transcribe_audio(transcriber: Transcriber | None, audio_file: str) -> str:
     """Return the transcript, or "" when nothing could be recognized (caller reports the error)."""
     try:
@@ -134,7 +153,8 @@ def transcribe_audio(transcriber: Transcriber | None, audio_file: str) -> str:
             return ""
 
         audio = decode_audio(audio_file)
-        if audio.size == 0:
+        if is_silent(audio):
+            logger.info("Audio is silent; skipping transcription.")
             return ""
 
         with _asr_lock:
@@ -143,13 +163,26 @@ def transcribe_audio(transcriber: Transcriber | None, audio_file: str) -> str:
 
                 # mlx-whisper decodes greedily (no beam search support)
                 result = mlx_whisper.transcribe(audio, path_or_hf_repo=transcriber.model, language="ar")
-                text = (result.get("text") or "").strip()
+                parts = [
+                    (seg.get("text") or "").strip()
+                    for seg in result.get("segments", [])
+                    if not _is_no_speech(seg.get("no_speech_prob"), seg.get("avg_logprob"))
+                ]
             else:
                 beam_size = int(os.getenv("ASR_BEAM_SIZE", "5"))
-                segments, _ = transcriber.model.transcribe(audio, language="ar", beam_size=beam_size)
-                text = " ".join(segment.text.strip() for segment in segments if segment.text).strip()
+                segments, _ = transcriber.model.transcribe(
+                    audio,
+                    language="ar",
+                    beam_size=beam_size,
+                    vad_filter=os.getenv("ASR_VAD", "true").strip().lower() in {"1", "true", "yes", "on"},
+                )
+                parts = [
+                    (segment.text or "").strip()
+                    for segment in segments
+                    if not _is_no_speech(getattr(segment, "no_speech_prob", None), getattr(segment, "avg_logprob", None))
+                ]
 
-        return text
+        return " ".join(p for p in parts if p).strip()
     except Exception as e:
         logger.error("Error in transcription: %s", e)
         return ""

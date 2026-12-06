@@ -61,6 +61,27 @@ def _generation_options() -> dict[str, Any]:
     }
 
 
+def _enable_prompt_cache(llm: Any) -> None:
+    """Keep processed prompt states in RAM so the schema isn't re-read for every question.
+
+    Each question runs two prompts (SQL generation, then the spoken answer), so the
+    schema prompt would otherwise be evicted between questions. With the cache, the
+    longest matching prefix (system prompt + schema) is restored instead of recomputed:
+    measured on an M4, ~1,850 schema tokens went from 10.3 s to 0.5 s.
+    """
+    cache_mb = _env_int("LLAMA_PROMPT_CACHE_MB", 2048)
+    if cache_mb <= 0:
+        logger.info("llama.cpp prompt cache disabled.")
+        return
+    try:
+        from llama_cpp import LlamaRAMCache
+
+        llm.set_cache(LlamaRAMCache(capacity_bytes=cache_mb * 1024 * 1024))
+        logger.info("llama.cpp prompt cache enabled (%d MB).", cache_mb)
+    except Exception as e:
+        logger.warning("Could not enable llama.cpp prompt cache: %s", e)
+
+
 def load_llm() -> Any | None:
     """Load the GGUF model once, offloading all layers to the Apple GPU via Metal."""
     global _llm
@@ -75,10 +96,15 @@ def load_llm() -> Any | None:
             raise FileNotFoundError(f"GGUF model not found: {model_path}")
 
         n_threads = _env_int("LLAMA_N_THREADS", 0) or None  # None → llama.cpp picks
-        logger.info("Loading llama.cpp model from %s (Metal)...", model_path)
+        n_gpu_layers = _env_int("LLAMA_N_GPU_LAYERS", -1)
+        logger.info(
+            "Loading llama.cpp model from %s (%s)...",
+            model_path,
+            "CPU only" if n_gpu_layers == 0 else "GPU offload",
+        )
         _llm = Llama(
             model_path=str(model_path),
-            n_gpu_layers=_env_int("LLAMA_N_GPU_LAYERS", -1),  # -1 = all layers on Metal GPU
+            n_gpu_layers=n_gpu_layers,  # -1 = all layers on the GPU (Metal on Apple Silicon)
             n_ctx=_env_int("LLAMA_N_CTX", 8192),
             n_batch=_env_int("LLAMA_N_BATCH", 512),
             n_threads=n_threads,
@@ -86,6 +112,7 @@ def load_llm() -> Any | None:
             chat_format=os.getenv("LLAMA_CHAT_FORMAT", "").strip() or None,  # None → use GGUF template
             verbose=os.getenv("LLAMA_VERBOSE", "false").strip().lower() in _TRUE,
         )
+        _enable_prompt_cache(_llm)
         logger.info("llama.cpp model loaded.")
         return _llm
     except Exception as e:

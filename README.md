@@ -314,9 +314,28 @@ All query results are formatted for Arabic TTS consumption:
 
 ## Running Tests
 
+**Unit tests:** fast, with models and MySQL faked. They need only `backend/requirements-test.txt`:
+
 ```bash
-python -m pytest backend/tests/ -v --tb=short
+pip install -r backend/requirements-test.txt
+python -m pytest backend/tests -q
 ```
+
+**End-to-end tests** (`backend/tests/e2e`): these run the real app with real models and MySQL loaded with the demo data. They check speech recognition and text-to-speech end to end, plus uploads, CSV export, and a text-to-SQL accuracy score on 16 Arabic questions (`eval_questions.json`). They're skipped unless `E2E=1`:
+
+```bash
+cd backend && E2E=1 python -m pytest tests/e2e -v -s
+```
+
+### Continuous integration (GitHub Actions)
+
+| Workflow | When | What |
+|---|---|---|
+| `tests.yml` | Every push and pull request | Unit tests (~1 min) |
+| `pipeline.yml` | Pull requests to `main`, nightly, manual | End-to-end on CPU with MySQL 8.4 and the demo data. Pull requests use Qwen2.5-1.5B (score is reported only); nightly and manual runs use Qwen2.5-7B and fail below 80% accuracy. The score table appears in the job summary. |
+| `macos.yml` | Weekly, or when the ML code or requirements change | Installs the Apple Silicon stack (llama.cpp with Metal, MLX Whisper) on a macOS arm64 runner and runs the unit tests |
+
+Models are cached between runs. To run the 7B model manually, go to **Actions → Model pipeline → Run workflow**.
 
 ---
 
