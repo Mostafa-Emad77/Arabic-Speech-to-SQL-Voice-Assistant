@@ -1,0 +1,52 @@
+name: Apple Silicon install check
+
+# GitHub's macOS runners have no GPU access, so this checks that the Mac-specific stack
+# installs and imports (llama.cpp built with Metal, MLX Whisper) and that unit tests pass.
+# Metal/MLX speed is only measurable on a real Mac.
+on:
+  push:
+    paths:
+      - backend/requirements.txt
+      - backend/speech.py
+      - backend/sql_engine.py
+      - .github/workflows/macos.yml
+  schedule:
+    - cron: "0 3 * * 1" # weekly, Monday 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS arm64 install + unit tests
+    runs-on: macos-latest # Apple Silicon
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install requirements (llama.cpp with Metal)
+        env:
+          CMAKE_ARGS: -DGGML_METAL=on
+        run: pip install -r backend/requirements.txt pytest httpx
+
+      - name: Check Apple Silicon packages
+        run: |
+          python - <<'EOF'
+          import platform, llama_cpp, mlx.core as mx, mlx_whisper, av, supertonic
+          print("machine:", platform.machine())
+          print("llama-cpp-python:", llama_cpp.__version__)
+          print("llama.cpp GPU offload compiled in:", llama_cpp.llama_supports_gpu_offload())
+          print("mlx default device:", mx.default_device())
+          assert platform.machine() == "arm64"
+          EOF
+          cd backend && python -c "import speech; print('ASR backend (auto):', speech.resolve_asr_backend())"
+
+      - name: Unit tests
+        run: python -m pytest backend/tests -q

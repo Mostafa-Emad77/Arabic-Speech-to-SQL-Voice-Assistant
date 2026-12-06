@@ -93,3 +93,107 @@ def test_union_select():
     is_safe, error = validate_read_only_sql(query)
     assert is_safe is True
     assert error is None
+
+
+# ── Dangerous functions and clauses ──
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT SLEEP(10)",
+        "SELECT * FROM employees WHERE SLEEP(1) = 0",
+        "SELECT BENCHMARK(1000000, MD5('x'))",
+        "SELECT LOAD_FILE('/etc/passwd')",
+        "SELECT GET_LOCK('x', 10)",
+        "SELECT * FROM employees FOR UPDATE",
+        "SELECT * FROM employees LOCK IN SHARE MODE",
+    ],
+)
+def test_blocked_functions_and_clauses(query):
+    is_safe, _ = validate_read_only_sql(query)
+    assert is_safe is False, f"Dangerous query allowed: {query!r}"
+
+
+def test_column_named_like_function_is_allowed():
+    assert validate_read_only_sql("SELECT sleep_hours FROM employees")[0] is True
+
+
+# ── execute_query_with_metadata (fake connection) ──
+
+import database  # noqa: E402
+
+
+class FakeCursor:
+    def __init__(self, rows, fail=None):
+        self.rows = list(rows)
+        self.fail = fail
+        self.description = [("id",), ("name",)]
+        self.closed = False
+
+    def execute(self, query):
+        if self.fail:
+            raise self.fail
+
+    def fetchmany(self, n):
+        return self.rows[:n]
+
+    def fetchall(self):
+        return self.rows
+
+    def close(self):
+        self.closed = True
+
+
+class FakeConnection:
+    def __init__(self, cursor, connected=True):
+        self._cursor = cursor
+        self.connected = connected
+        self.reconnected = False
+
+    def cursor(self):
+        return self._cursor
+
+    def is_connected(self):
+        return self.connected
+
+    def reconnect(self, attempts, delay):
+        self.reconnected = True
+        self.connected = True
+
+
+def test_execute_truncates_and_flags_overflow():
+    cursor = FakeCursor([(i, f"n{i}") for i in range(10)])
+    rows, cols, meta = database.execute_query_with_metadata(
+        FakeConnection(cursor), "SELECT id, name FROM t", max_rows=3, enable_csv_export=True
+    )
+    assert len(rows) == 3 and cols == ["id", "name"]
+    assert meta["overflow"] is True and meta["csv_export_available"] is True
+    assert cursor.closed
+
+
+def test_execute_reports_db_error_in_metadata():
+    cursor = FakeCursor([], fail=Exception("Unknown column 'x'"))
+    rows, cols, meta = database.execute_query_with_metadata(
+        FakeConnection(cursor), "SELECT x FROM t", max_rows=10, enable_csv_export=False
+    )
+    assert rows is None and "Unknown column" in meta["error"]
+    assert cursor.closed
+
+
+def test_execute_blocks_unsafe_sql_without_touching_db():
+    conn = FakeConnection(FakeCursor([], fail=AssertionError("must not execute")))
+    rows, _, meta = database.execute_query_with_metadata(conn, "DROP TABLE t", max_rows=10, enable_csv_export=False)
+    assert rows is None and meta["error"]
+
+
+def test_execute_reconnects_dropped_connection(monkeypatch):
+    monkeypatch.setattr(database, "_configure_session", lambda c: None)
+    conn = FakeConnection(FakeCursor([(1, "a")]), connected=False)
+    rows, _, _ = database.execute_query_with_metadata(conn, "SELECT id, name FROM t", max_rows=10, enable_csv_export=False)
+    assert conn.reconnected and rows == [(1, "a")]
+
+
+def test_execute_without_connection():
+    rows, _, meta = database.execute_query_with_metadata(None, "SELECT 1", max_rows=10, enable_csv_export=False)
+    assert rows is None and meta["error"] == "No database connection."
