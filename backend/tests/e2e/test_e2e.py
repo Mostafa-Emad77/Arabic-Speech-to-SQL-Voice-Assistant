@@ -167,7 +167,9 @@ def test_silence_is_rejected_before_the_llm(client):
 
 
 def test_large_result_and_csv_export(client):
-    out = ask(client, "أظهر جميع عناصر الطلبات")
+    # Names the table explicitly: this tests truncation + export, not the model's join skills
+    # (a vague "all order items" made small models invent joins).
+    out = ask(client, "أظهر جميع الصفوف من جدول order_items")
     meta = out["metadata"]
     assert meta.get("overflow") and meta.get("export_token"), f"SQL: {out['sql']}"
     csv = client.post("/export_csv", data={"token": meta["export_token"]})

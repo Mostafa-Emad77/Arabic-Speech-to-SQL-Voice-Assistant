@@ -96,10 +96,15 @@ def load_llm() -> Any | None:
             raise FileNotFoundError(f"GGUF model not found: {model_path}")
 
         n_threads = _env_int("LLAMA_N_THREADS", 0) or None  # None → llama.cpp picks
-        logger.info("Loading llama.cpp model from %s (Metal)...", model_path)
+        n_gpu_layers = _env_int("LLAMA_N_GPU_LAYERS", -1)
+        logger.info(
+            "Loading llama.cpp model from %s (%s)...",
+            model_path,
+            "CPU only" if n_gpu_layers == 0 else "GPU offload",
+        )
         _llm = Llama(
             model_path=str(model_path),
-            n_gpu_layers=_env_int("LLAMA_N_GPU_LAYERS", -1),  # -1 = all layers on Metal GPU
+            n_gpu_layers=n_gpu_layers,  # -1 = all layers on the GPU (Metal on Apple Silicon)
             n_ctx=_env_int("LLAMA_N_CTX", 8192),
             n_batch=_env_int("LLAMA_N_BATCH", 512),
             n_threads=n_threads,

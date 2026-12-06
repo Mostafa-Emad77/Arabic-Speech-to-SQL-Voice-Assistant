@@ -54,16 +54,65 @@ def test_transcribe_uses_faster_whisper_backend(tmp_path):
     _write_webm_opus(path)
 
     class Segment:
-        def __init__(self, text):
+        def __init__(self, text, no_speech_prob=0.01, avg_logprob=-0.2):
             self.text = text
+            self.no_speech_prob = no_speech_prob
+            self.avg_logprob = avg_logprob
 
     class FakeWhisper:
-        def transcribe(self, audio, language, beam_size):
-            assert language == "ar" and audio.dtype == np.float32
-            return [Segment(" كم عدد "), Segment("الموظفين؟ ")], None
+        def transcribe(self, audio, language, beam_size, vad_filter):
+            assert language == "ar" and audio.dtype == np.float32 and vad_filter is True
+            return [
+                Segment(" كم عدد "),
+                Segment("ترجمة نانسي قنقر", no_speech_prob=0.95),  # typical Whisper silence hallucination
+                Segment("الموظفين؟ "),
+            ], None
 
     text = speech.transcribe_audio(speech.Transcriber(backend="faster-whisper", model=FakeWhisper()), str(path))
     assert text == "كم عدد الموظفين؟"
+
+
+def test_silent_audio_never_reaches_the_model(tmp_path):
+    import wave
+
+    path = tmp_path / "silence.wav"
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x00" * 16000)
+
+    class MustNotRun:
+        def transcribe(self, *args, **kwargs):
+            raise AssertionError("model called on silence")
+
+    assert speech.transcribe_audio(speech.Transcriber(backend="faster-whisper", model=MustNotRun()), str(path)) == ""
+
+
+@pytest.mark.parametrize(
+    "no_speech_prob, avg_logprob, dropped",
+    [(0.1, -0.3, False), (0.7, -0.5, False), (0.7, -1.5, True), (0.95, -0.2, True), (None, None, False)],
+)
+def test_no_speech_rule(no_speech_prob, avg_logprob, dropped):
+    assert speech._is_no_speech(no_speech_prob, avg_logprob) is dropped
+
+
+def test_mlx_backend_drops_no_speech_segments(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    path = tmp_path / "rec.webm"
+    _write_webm_opus(path)
+    fake = types.SimpleNamespace(
+        transcribe=lambda audio, path_or_hf_repo, language: {
+            "segments": [
+                {"text": " كم عدد الطلبات؟", "no_speech_prob": 0.02, "avg_logprob": -0.3},
+                {"text": " اشتركوا في القناة", "no_speech_prob": 0.97, "avg_logprob": -0.4},
+            ]
+        }
+    )
+    monkeypatch.setitem(sys.modules, "mlx_whisper", fake)
+    assert speech.transcribe_audio(speech.Transcriber(backend="mlx", model="repo"), str(path)) == "كم عدد الطلبات؟"
 
 
 @pytest.mark.parametrize("value", ["mlx", "faster-whisper"])
