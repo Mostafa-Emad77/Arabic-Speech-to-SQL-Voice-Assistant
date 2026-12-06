@@ -355,6 +355,11 @@ def _parse_schema_columns(db_schema: str) -> list[tuple[str, list[tuple[str, str
     return tables
 
 
+def _is_id_column(name: str) -> bool:
+    lower = name.lower()
+    return lower == "id" or lower.endswith("_id") or lower.startswith("id_") or name.startswith("رقم")
+
+
 def _generate_suggestions(db_schema: str) -> list[dict[str, str]]:
     """Generate 3 Arabic question suggestions based on the current schema."""
     tables = _parse_schema_columns(db_schema)
@@ -381,8 +386,8 @@ def _generate_suggestions(db_schema: str) -> list[dict[str, str]]:
 
         # Numeric columns → aggregate
         num_cols = [c for c, t in cols if any(k in t for k in ("INT", "FLOAT", "DECIMAL", "DOUBLE"))]
-        # Exclude likely primary-key columns
-        num_cols = [c for c in num_cols if c.lower() not in ("id", "رقم")]
+        # Exclude ID / key columns ("employee_id", "رقم_الموظف"): "the highest ID" is not a useful question
+        num_cols = [c for c in num_cols if not _is_id_column(c)]
         if num_cols:
             suggestions.append({
                 "text": f"ما أعلى {num_cols[0]} في {tname}",
